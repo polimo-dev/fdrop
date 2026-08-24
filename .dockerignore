@@ -1,0 +1,10 @@
+.git/
+.omc/
+.gitignore
+data/
+.env
+dist/
+fdrop
+README.md
+docker-compose.yml
+screenshot-*.png

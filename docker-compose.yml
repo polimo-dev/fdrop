@@ -1,0 +1,62 @@
+# Standalone deployment. To fold fdrop into a compose stack you already have,
+# see the snippet in README.md.
+services:
+  fdrop:
+    build:
+      context: .
+      # Build for the architecture that will run it, even when building
+      # elsewhere. Drop this to build for the local platform.
+      platforms:
+        - linux/amd64
+    image: ghcr.io/polimo-dev/fdrop:latest
+    container_name: fdrop
+
+    ports:
+      # Change to "127.0.0.1:8080:8080" if a TLS proxy on this host will be the
+      # only thing talking to it. Anything reachable from the internet should be
+      # served over HTTPS: session cookies are what protect the admin page.
+      - "8080:8080"
+
+    environment:
+      # The one value you have to set. This is the address someone retypes on
+      # the other machine, so keep the hostname short. It is used verbatim to
+      # build links; the request's Host header is never consulted.
+      FDROP_BASE_URL: https://f.example.com
+
+      # Everything below is optional and shown at its default. README.md
+      # explains each one.
+      # FDROP_AUTH: "true"              # "false" removes the login entirely
+      # FDROP_SESSION_TTL: "720h"
+      # FDROP_COOKIE_SECURE: "auto"     # auto | true | false
+      # FDROP_MAX_FILE_MB: "512"
+      # FDROP_MAX_TOTAL_GB: "5"
+      # FDROP_ID_LENGTH: "5"
+      # FDROP_DEFAULT_DOWNLOADS: "1"
+      # FDROP_DEFAULT_EXPIRY: "1h"
+      # FDROP_MAX_UPLOADS: "2"
+      # FDROP_TIMING_FLOOR: "100ms"
+      # FDROP_SWEEP_INTERVAL: "5m"
+      # FDROP_TRUST_PROXY: "false"      # "true" only behind a proxy you control
+      # FDROP_LOG_LEVEL: "info"
+
+    volumes:
+      # Created on first start. The container runs as uid 0 so this works with
+      # no preparation; see the note in the Dockerfile for running unprivileged.
+      - ./data:/data
+
+    # Run as a specific uid instead. The directory must already be owned by it:
+    #     sudo chown -R 1000:1000 ./data
+    # user: "1000:1000"
+
+    restart: unless-stopped
+
+    # The service idles around 15MB and stays flat during transfers, so this cap
+    # is pure insurance: a runaway cannot take the host down with it.
+    mem_limit: 256m
+    memswap_limit: 256m
+
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

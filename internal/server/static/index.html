@@ -1,0 +1,188 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="robots" content="noindex, nofollow">
+<meta name="color-scheme" content="light dark">
+<title>fdrop</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230f766e'/%3E%3Cpath d='M16 7v13m0 0-5-5m5 5 5-5M8 24h16' stroke='%23fff' stroke-width='2.5' stroke-linecap='round' stroke-linejoin='round' fill='none'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+<div class="wrap">
+
+  <header class="masthead">
+    <h1>fdrop</h1>
+    <p>Upload a file, get an address short enough to type.</p>
+  </header>
+
+  <!-- Gate: first-run setup, or sign in -->
+  <section class="card" id="gate" hidden aria-labelledby="gateTitle">
+    <h2 class="gate__title" id="gateTitle">Sign in</h2>
+    <p class="gate__hint" id="gateHint"></p>
+
+    <form id="gateForm" autocomplete="on">
+      <div class="field">
+        <label for="username">Username</label>
+        <input type="text" id="username" name="username" autocomplete="username"
+               autocapitalize="none" autocorrect="off" spellcheck="false" required>
+      </div>
+      <div class="field">
+        <label for="password">Password</label>
+        <input type="password" id="password" name="password" required>
+      </div>
+      <div class="field" id="confirmField" hidden>
+        <label for="confirmPassword">Confirm password</label>
+        <input type="password" id="confirmPassword" name="confirm" autocomplete="new-password">
+      </div>
+      <button type="submit" class="btn btn--primary" id="gateSubmit">Sign in</button>
+    </form>
+
+    <p class="alert" id="gateAlert" role="alert" hidden></p>
+  </section>
+
+  <!-- Application -->
+  <div id="app" hidden>
+
+    <section class="card" aria-labelledby="uploadHeading">
+      <h2 id="uploadHeading" class="visually-hidden">Upload</h2>
+
+      <label class="dropzone" id="dropzone" for="fileInput">
+        <svg class="dropzone__icon" viewBox="0 0 24 24" aria-hidden="true">
+          <path d="M12 4v11m0 0-4-4m4 4 4-4M5 19h14" fill="none" stroke="currentColor"
+                stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+        <span class="dropzone__label" id="dropzoneLabel">Choose a file or drop it here</span>
+        <span class="dropzone__hint" id="dropzoneHint">one file at a time</span>
+      </label>
+      <input type="file" id="fileInput" class="visually-hidden">
+
+      <div class="fields">
+        <div class="field">
+          <label for="downloads">Downloads</label>
+          <select id="downloads">
+            <option value="1">1 download</option>
+            <option value="2">2 downloads</option>
+            <option value="3">3 downloads</option>
+            <option value="5">5 downloads</option>
+            <option value="10">10 downloads</option>
+            <option value="20">20 downloads</option>
+            <option value="50">50 downloads</option>
+            <option value="100">100 downloads</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="expiry">Expires</label>
+          <select id="expiry">
+            <option value="5m">5 minutes</option>
+            <option value="15m">15 minutes</option>
+            <option value="1h">1 hour</option>
+            <option value="6h">6 hours</option>
+            <option value="24h">1 day</option>
+            <option value="72h">3 days</option>
+            <option value="168h">7 days</option>
+            <option value="720h">30 days</option>
+          </select>
+        </div>
+      </div>
+
+      <button type="button" class="btn btn--primary" id="uploadBtn" disabled>Upload</button>
+
+      <div class="progress" id="progress" hidden>
+        <div class="progress__bar"><div class="progress__fill" id="progressFill"></div></div>
+        <span class="progress__text" id="progressText">0%</span>
+      </div>
+
+      <p class="alert" id="alert" role="alert" hidden></p>
+    </section>
+
+    <section class="ticket" id="result" hidden aria-live="polite">
+      <button type="button" class="ticket__close" id="resultClose" aria-label="Dismiss this link">
+        <svg viewBox="0 0 24 24" aria-hidden="true">
+          <path d="M6 6l12 12M18 6L6 18" fill="none" stroke="currentColor"
+                stroke-width="1.8" stroke-linecap="round"/>
+        </svg>
+      </button>
+      <p class="ticket__url">
+        <span class="ticket__origin" id="resultOrigin"></span><wbr><span class="ticket__id" id="resultId"></span>
+      </p>
+      <p class="ticket__meta" id="resultMeta"></p>
+      <button type="button" class="btn btn--ghost" id="copyBtn">Copy address</button>
+    </section>
+
+    <section class="card" aria-labelledby="linksHeading">
+      <div class="section-head">
+        <div class="section-head__left">
+          <h2 id="linksHeading">Active links</h2>
+          <button type="button" class="icon-only" id="refreshBtn"
+                  title="Reload the list" aria-label="Reload the list">
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M21 12a9 9 0 1 1-2.64-6.36M21 3v6h-6" fill="none" stroke="currentColor"
+                    stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+          </button>
+        </div>
+        <span class="usage" id="usage"></span>
+      </div>
+      <ul class="links" id="linkList"></ul>
+      <p class="empty" id="linksEmpty" hidden>No links yet.</p>
+    </section>
+
+    <!-- Account -->
+    <section class="card account" id="account" hidden aria-labelledby="accountHeading">
+      <div class="section-head">
+        <h2 id="accountHeading">Account</h2>
+        <span class="usage" id="accountUser"></span>
+      </div>
+
+      <div class="account__actions">
+        <button type="button" class="icon-btn" id="togglePassword">Change password</button>
+        <button type="button" class="icon-btn" id="logoutBtn">Sign out</button>
+      </div>
+
+      <form id="passwordForm" hidden>
+        <div class="field">
+          <label for="currentPassword">Current password</label>
+          <input type="password" id="currentPassword" autocomplete="current-password" required>
+        </div>
+        <div class="field">
+          <label for="newPassword">New password</label>
+          <input type="password" id="newPassword" autocomplete="new-password" required>
+        </div>
+        <div class="field">
+          <label for="newPasswordConfirm">Confirm new password</label>
+          <input type="password" id="newPasswordConfirm" autocomplete="new-password" required>
+        </div>
+        <button type="submit" class="btn btn--primary" id="passwordSubmit">Change password</button>
+        <p class="account__note">Changing the password signs out every other browser.</p>
+      </form>
+
+      <p class="alert" id="accountAlert" role="alert" hidden></p>
+      <p class="notice" id="accountNotice" role="status" hidden></p>
+    </section>
+
+  </div>
+</div>
+
+<template id="linkTemplate">
+  <li class="link">
+    <div class="link__main">
+      <a class="link__id" data-role="id" href="#" rel="noreferrer"></a>
+      <span class="link__name" data-role="name"></span>
+    </div>
+    <div class="link__meta">
+      <span data-role="size"></span>
+      <span data-role="downloads"></span>
+      <span data-role="expires"></span>
+    </div>
+    <div class="link__actions">
+      <button type="button" class="icon-btn" data-role="copy" title="Copy address">Copy</button>
+      <button type="button" class="icon-btn icon-btn--danger" data-role="delete" title="Delete">Delete</button>
+    </div>
+  </li>
+</template>
+
+<script src="/static/app.js" defer></script>
+</body>
+</html>

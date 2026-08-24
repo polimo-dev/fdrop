@@ -1,0 +1,13 @@
+# Runtime data: SQLite database, uploaded blobs, scratch files.
+/data/
+
+# Local configuration.
+.env
+
+# Build output.
+/fdrop
+/dist/
+
+# Tooling / editor state.
+.DS_Store
+.omc/
