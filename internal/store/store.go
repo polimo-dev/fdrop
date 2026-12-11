@@ -67,7 +67,8 @@ CREATE TABLE IF NOT EXISTS files (
 	downloads     INTEGER NOT NULL DEFAULT 0,
 	max_downloads INTEGER NOT NULL,
 	created_at    INTEGER NOT NULL,
-	expires_at    INTEGER NOT NULL
+	expires_at    INTEGER NOT NULL,
+	pending       INTEGER NOT NULL DEFAULT 0
 ) STRICT;
 
 CREATE INDEX IF NOT EXISTS idx_files_expires_at ON files(expires_at);
@@ -126,7 +127,37 @@ func Open(path string) (*Store, error) {
 		db.Close()
 		return nil, fmt.Errorf("store: migrate: %w", err)
 	}
+	if err := migrate(ctx, db); err != nil {
+		db.Close()
+		return nil, err
+	}
+	// A reservation only means something while the process that made it is
+	// still streaming. Whatever is left over belongs to transfers that died
+	// with the previous process.
+	if _, err := db.ExecContext(ctx, `UPDATE files SET pending = 0 WHERE pending <> 0`); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("store: reset reservations: %w", err)
+	}
 	return &Store{db: db}, nil
+}
+
+// migrate brings a database created by an older build up to the current
+// schema. CREATE TABLE IF NOT EXISTS leaves an existing table untouched, so
+// columns added since have to be added here.
+func migrate(ctx context.Context, db *sql.DB) error {
+	var n int
+	err := db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM pragma_table_info('files') WHERE name = 'pending'`).Scan(&n)
+	if err != nil {
+		return fmt.Errorf("store: inspect schema: %w", err)
+	}
+	if n == 0 {
+		if _, err := db.ExecContext(ctx,
+			`ALTER TABLE files ADD COLUMN pending INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return fmt.Errorf("store: add pending column: %w", err)
+		}
+	}
+	return nil
 }
 
 // Close releases the database handle.
@@ -203,35 +234,61 @@ func (s *Store) Get(ctx context.Context, fileID string, now time.Time) (*File, e
 	return f, nil
 }
 
-// Consume records one completed download.
+// Reserve claims one of the file's remaining downloads for a transfer that is
+// about to start, and returns the file. ErrNotFound means there is nothing left
+// to claim: the ID is unknown, expired, spent, or every remaining download is
+// already being streamed to someone else.
 //
-// The conditional UPDATE is what makes the limit hold when two downloads of the
-// same one-shot link finish at the same instant: only rows still under the cap
-// are touched. spent reports that this download was the last one, so the caller
-// should delete the file.
-func (s *Store) Consume(ctx context.Context, fileID string) (spent bool, err error) {
-	res, err := s.db.ExecContext(ctx,
-		`UPDATE files SET downloads = downloads + 1
-		 WHERE id = ? AND downloads < max_downloads`, fileID)
+// Claiming before the first byte is what makes the limit hold under
+// concurrency. Counting only when a transfer finishes would let any number of
+// requests that start together all pass the check and all receive the file.
+// The claim is a single conditional UPDATE, so two requests cannot both take
+// the last one.
+//
+// Every successful Reserve must be followed by exactly one Finish or Release.
+func (s *Store) Reserve(ctx context.Context, fileID string, now time.Time) (*File, error) {
+	row := s.db.QueryRowContext(ctx,
+		`UPDATE files SET pending = pending + 1
+		 WHERE id = ? AND expires_at > ? AND downloads + pending < max_downloads
+		 RETURNING `+selectCols,
+		fileID, now.Unix())
+	f, err := scanFile(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
 	if err != nil {
-		return false, fmt.Errorf("store: consume: %w", err)
+		return nil, fmt.Errorf("store: reserve: %w", err)
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		// Someone else consumed the last download while this transfer ran; that
-		// request owns the cleanup.
-		return false, nil
-	}
+	return f, nil
+}
+
+// Finish turns a reservation into a completed download. spent reports that it
+// was the last one allowed, so the caller should delete the file.
+func (s *Store) Finish(ctx context.Context, fileID string) (spent bool, err error) {
 	var downloads, max int
 	err = s.db.QueryRowContext(ctx,
-		`SELECT downloads, max_downloads FROM files WHERE id = ?`, fileID).
+		`UPDATE files SET downloads = downloads + 1, pending = MAX(pending - 1, 0)
+		 WHERE id = ?
+		 RETURNING downloads, max_downloads`, fileID).
 		Scan(&downloads, &max)
 	if errors.Is(err, sql.ErrNoRows) {
+		// Expired and swept, or deleted by hand, while the transfer ran.
 		return false, nil
 	}
 	if err != nil {
-		return false, fmt.Errorf("store: consume read back: %w", err)
+		return false, fmt.Errorf("store: finish: %w", err)
 	}
 	return downloads >= max, nil
+}
+
+// Release gives back a reservation whose transfer did not complete, so a
+// dropped connection does not cost a download.
+func (s *Store) Release(ctx context.Context, fileID string) error {
+	if _, err := s.db.ExecContext(ctx,
+		`UPDATE files SET pending = pending - 1 WHERE id = ? AND pending > 0`, fileID); err != nil {
+		return fmt.Errorf("store: release: %w", err)
+	}
+	return nil
 }
 
 // Delete removes a row and returns it, so the caller can unlink the blob.

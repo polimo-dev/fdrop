@@ -5,14 +5,19 @@
 package ratelimit
 
 import (
+	"cmp"
+	"slices"
 	"sync"
 	"time"
 )
 
-// maxKeys bounds memory under a distributed scan. Once exceeded, the oldest
-// idle buckets are dropped; a limiter that forgets an attacker occasionally is
-// still far better than one that OOMs the host.
+// maxKeys bounds memory under a distributed scan.
 const maxKeys = 20000
+
+// evictFraction is how much of a full table is dropped to make room. Evicting
+// in batches keeps the cost of a flood at one sort per few thousand new keys
+// instead of one per request.
+const evictFraction = 10
 
 type bucket struct {
 	tokens float64
@@ -43,20 +48,25 @@ func (l *Limiter) bucketFor(key string, now time.Time) *bucket {
 	b, ok := l.buckets[key]
 	if !ok {
 		if len(l.buckets) >= maxKeys {
-			l.evictLocked(now)
+			l.makeRoomLocked(now)
 		}
 		b = &bucket{tokens: l.limit, last: now}
 		l.buckets[key] = b
 		return b
 	}
-	// Refill proportionally to elapsed time, capped at the burst size.
+	l.refill(b, now)
+	return b
+}
+
+// refill tops b up for the time elapsed since it was last touched, capped at
+// the burst size.
+func (l *Limiter) refill(b *bucket, now time.Time) {
 	elapsed := now.Sub(b.last).Seconds()
 	b.tokens += elapsed * (l.limit / l.window.Seconds())
 	if b.tokens > l.limit {
 		b.tokens = l.limit
 	}
 	b.last = now
-	return b
 }
 
 // Allow consumes one token for key and reports whether the event is permitted.
@@ -73,28 +83,38 @@ func (l *Limiter) Allow(key string) bool {
 	return true
 }
 
-// Permitted reports whether key has capacity right now, consuming nothing.
-//
-// Paired with Penalize this separates "may this attempt proceed" from "this
-// attempt was wrong", so that succeeding at something does not use up the
-// allowance for doing it again. Signing in correctly on several devices in a
-// row should not lock anyone out; only failures should count.
-func (l *Limiter) Permitted(key string) bool {
+// Exhausted reports whether key has no token left right now, consuming
+// nothing. It lets a caller refuse work for a client that is already over its
+// limit before doing that work, where Allow would charge for the asking.
+func (l *Limiter) Exhausted(key string) bool {
 	now := l.now()
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	return l.bucketFor(key, now).tokens >= 1
+	b, ok := l.buckets[key]
+	if !ok {
+		return false
+	}
+	l.refill(b, now)
+	return b.tokens < 1
 }
 
-// Penalize records one failed attempt against key.
-func (l *Limiter) Penalize(key string) {
+// Refund returns one token to key, undoing an earlier Allow.
+//
+// This is how "only failures count" is expressed without a gap between the
+// check and the charge: an attempt takes its token up front, in the same
+// critical section that decides whether it may proceed, and gets it back if it
+// turns out to have been legitimate. Checking first and charging afterwards
+// would let every request that arrives during a slow verification pass the
+// check before any of them had been charged.
+func (l *Limiter) Refund(key string) {
 	now := l.now()
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
 	b := l.bucketFor(key, now)
-	if b.tokens >= 1 {
-		b.tokens--
+	b.tokens++
+	if b.tokens > l.limit {
+		b.tokens = l.limit
 	}
 }
 
@@ -131,10 +151,36 @@ func (l *Limiter) evictLocked(now time.Time) {
 			delete(l.buckets, k)
 		}
 	}
-	// Still over budget (an active flood from many sources): drop everything.
-	// The alternative is unbounded growth.
-	if len(l.buckets) >= maxKeys {
-		clear(l.buckets)
+}
+
+// makeRoomLocked frees space in a full table.
+//
+// Idle buckets go first. If that is not enough the table is full of clients
+// seen within the last window, which is a flood from many sources, and the
+// buckets holding the most tokens are dropped. Those are the cheapest to
+// forget: a bucket that has barely been drawn on is nearly indistinguishable
+// from the fresh one its key would get next time. Clients that have used up
+// their allowance sit at the other end of that order and stay throttled, which
+// is the property that matters. Dropping everything instead would hand every
+// throttled client a clean slate whenever someone filled the table.
+func (l *Limiter) makeRoomLocked(now time.Time) {
+	l.evictLocked(now)
+	if len(l.buckets) < maxKeys {
+		return
+	}
+
+	type entry struct {
+		key    string
+		tokens float64
+	}
+	entries := make([]entry, 0, len(l.buckets))
+	for k, b := range l.buckets {
+		l.refill(b, now)
+		entries = append(entries, entry{k, b.tokens})
+	}
+	slices.SortFunc(entries, func(a, b entry) int { return cmp.Compare(b.tokens, a.tokens) })
+	for _, e := range entries[:max(1, len(entries)/evictFraction)] {
+		delete(l.buckets, e.key)
 	}
 }
 
