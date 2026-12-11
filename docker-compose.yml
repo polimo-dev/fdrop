@@ -36,7 +36,8 @@ services:
       # FDROP_MAX_UPLOADS: "2"
       # FDROP_TIMING_FLOOR: "100ms"
       # FDROP_SWEEP_INTERVAL: "5m"
-      # FDROP_TRUST_PROXY: "false"      # "true" only behind a proxy you control
+      # FDROP_TRUST_PROXY: "false"      # set "true" behind a proxy you control,
+      #                                 # and then do not publish the port publicly
       # FDROP_LOG_LEVEL: "info"
 
     volumes:

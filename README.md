@@ -94,6 +94,13 @@ If a proxy is in front, also set `FDROP_TRUST_PROXY=true` so rate limiting sees
 real client addresses. It defaults to **false**: with nothing in front, a
 forged `X-Forwarded-For` would otherwise buy a fresh identity per request.
 
+Behind a proxy this is not optional. Without it every request appears to come
+from the proxy, so all visitors share one rate-limit allowance: five wrong
+passwords from anyone lock the sign-in form for everyone, including you. Make
+sure the proxy is then the only way in — publish the port on loopback, or bind
+it there — because anything that can reach fdrop directly can put whatever it
+likes in `X-Forwarded-For`.
+
 ---
 
 ## Configuration
@@ -214,12 +221,22 @@ extra click there is pure friction.
 That means the download budget has to be protected here. These do **not** spend
 a download:
 
-- `HEAD` requests
-- `Sec-Purpose: prefetch`, `Purpose: prefetch`, `X-Purpose: preview`, `X-Moz: prefetch`
-- transfers that break partway — the counter only moves after the last byte is out
+- `HEAD` requests, which get the headers and nothing else
+- requests marked `Sec-Purpose: prefetch`, `Purpose: prefetch`,
+  `X-Purpose: preview` or `X-Moz: prefetch`, which are declined with a 503 and
+  never receive the file
+- transfers that break partway — the download only becomes permanent after the
+  last byte is out
 
-Without this, pasting a link into a chat app would let its preview bot consume
-the single allowed download before any human saw it.
+Without this, a browser or app that fetches a link speculatively would consume
+the single allowed download before any human asked for it.
+
+A download is claimed when a transfer starts, not when it ends, so requests that
+arrive together cannot all slip in under the limit: a one-download link goes to
+exactly one of them and the rest get the usual 404. If that transfer breaks, the
+claim is handed back and the link works again. A client that stops reading is
+cut off after two minutes without progress, so it cannot sit on a link
+indefinitely.
 
 ---
 
@@ -287,11 +304,20 @@ A 5-character ID is scannable in principle. The defenses are layered:
 
 1. **Short default expiry (1 download / 1 hour).** The exposure window is the
    strongest defense by a wide margin.
-2. **404 rate limiting.** 20 misses per minute per IP, then 429. Successful
-   downloads are not counted, so a valid link is never collateral damage.
+2. **404 rate limiting.** 20 misses per minute per client, and a client that
+   has run out gets a 429 for every ID, live or not, so ignoring the 429s gets
+   a scanner nowhere. An IPv6 client is counted by its /64, not by address.
+   Successful downloads are not counted, so a valid link is never collateral
+   damage.
 3. **Constant-time responses.** Every `/{id}` response waits for the same floor
    (100ms by default) before its status line is written, so latency does not
    reveal whether an ID exists.
+
+What this does not stop is a scan spread across many unrelated addresses: each
+one gets its own allowance, and 45 million is not a large number for a botnet.
+If your links carry anything that matters for longer than a few minutes, set
+`FDROP_ID_LENGTH` to 7 or 8. Two more characters make the space about a
+thousand times larger, and are still easy to type.
 
 Beyond that:
 
@@ -304,8 +330,10 @@ Beyond that:
 - The frontend is static, so there is no server-side template for user data to
   land in. The list renders through `textContent`, and the CSP is
   `default-src 'none'`.
-- Sign-in attempts are limited to 5 per minute per IP, on top of bcrypt's cost.
-  Only failures count, so signing in correctly never locks you out.
+- Sign-in attempts are limited to 5 per minute per client, on top of bcrypt's
+  cost. Only failures count, so signing in correctly never locks you out. At
+  most two password checks run at a time, so the sign-in form cannot be used to
+  tie up the CPU.
 - Writes require a double-submit CSRF token and are refused outright when the
   browser reports the request came from another site.
 

@@ -75,9 +75,11 @@ func run() error {
 
 	httpSrv := &http.Server{
 		Handler: srv.Handler(),
-		// Only the header phase is bounded. A 300MB upload from a phone and a
-		// download to a machine on hotel wifi are both legitimately slow, so
-		// read and write deadlines stay off.
+		// Only the header phase is bounded here. A 300MB upload from a phone
+		// and a download to a machine on hotel wifi are both legitimately
+		// slow, so there is no blanket read or write deadline; the handlers
+		// that need one set their own (a rolling deadline on downloads, a
+		// short one on JSON bodies).
 		ReadHeaderTimeout: 15 * time.Second,
 		IdleTimeout:       90 * time.Second,
 		MaxHeaderBytes:    1 << 16,

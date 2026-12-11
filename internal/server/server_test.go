@@ -372,10 +372,10 @@ func TestHeadDoesNotConsume(t *testing.T) {
 	}
 }
 
-// A link pasted into a chat app gets fetched by that app's unfurler before any
-// human sees it. If that spent the one allowed download, the link would arrive
-// dead.
-func TestPrefetchDoesNotConsume(t *testing.T) {
+// A speculative fetch must not spend the one allowed download, and must not be
+// a way to get the file without spending it either: it is declined, and the
+// real request that follows is served normally.
+func TestPrefetchIsDeclinedAndDoesNotConsume(t *testing.T) {
 	headers := []map[string]string{
 		{"Sec-Purpose": "prefetch"},
 		{"Sec-Purpose": "prefetch;anonymous-client-ip"},
@@ -390,14 +390,20 @@ func TestPrefetchDoesNotConsume(t *testing.T) {
 			content := []byte("payload")
 			f := e.mustUpload("doc.txt", content, 1, "1h")
 
-			resp := e.get("GET", "/"+f.ID, h)
-			body, _ := io.ReadAll(resp.Body)
-			resp.Body.Close()
-			if resp.StatusCode != http.StatusOK {
-				t.Fatalf("prefetch status = %d, want 200", resp.StatusCode)
-			}
-			if !bytes.Equal(body, content) {
-				t.Errorf("prefetch body = %q, want %q", body, content)
+			// Repeated on purpose: no number of these may yield the file.
+			for i := 0; i < 3; i++ {
+				resp := e.get("GET", "/"+f.ID, h)
+				body, _ := io.ReadAll(resp.Body)
+				resp.Body.Close()
+				if resp.StatusCode != http.StatusServiceUnavailable {
+					t.Fatalf("prefetch status = %d, want 503", resp.StatusCode)
+				}
+				if bytes.Contains(body, content) {
+					t.Fatalf("prefetch response carried the file: %q", body)
+				}
+				if cd := resp.Header.Get("Content-Disposition"); cd != "" {
+					t.Errorf("prefetch response names the file: Content-Disposition = %q", cd)
+				}
 			}
 
 			resp2 := e.get("GET", "/"+f.ID, nil)

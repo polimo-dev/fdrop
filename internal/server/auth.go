@@ -16,15 +16,28 @@ const (
 	sessionCookie = "fdrop_session"
 	csrfCookie    = "fdrop_csrf"
 
-	// loginPerMinute throttles password guessing per IP. bcrypt already makes
-	// each attempt expensive; this keeps that cost from becoming a denial of
-	// service against the server itself.
+	// loginPerMinute throttles password guessing per client. Only failures
+	// count: an attempt takes a token before it is checked and gets it back if
+	// it succeeds.
 	loginPerMinute = 5
+
+	// maxConcurrentHashes caps how many bcrypt computations run at once. Each
+	// one occupies a core for a couple of hundred milliseconds, and the
+	// per-client limit does not bound attempts spread over many addresses, so
+	// without a cap the sign-in form doubles as a way to starve the host.
+	maxConcurrentHashes = 2
+	// hashWait is how long a request queues for one of those slots before it
+	// is turned away.
+	hashWait = 10 * time.Second
 
 	// bodyLimit caps a JSON request body. These carry a username and a
 	// password, nothing more.
 	bodyLimit = 8 << 10
 )
+
+// bodyTimeout bounds how long a client may take to send a JSON body. It is a
+// variable only so tests can shorten it.
+var bodyTimeout = 15 * time.Second
 
 // sessionJSON tells the page which of its three screens to render.
 type sessionJSON struct {
@@ -164,12 +177,50 @@ func (s *Server) checkWrite(w http.ResponseWriter, r *http.Request) bool {
 }
 
 func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
+	// These bodies are a few hundred bytes. A client that trickles one in is
+	// holding a connection open, not typing slowly.
+	rc := http.NewResponseController(w)
+	_ = rc.SetReadDeadline(time.Now().Add(bodyTimeout))
+
 	r.Body = http.MaxBytesReader(w, r.Body, bodyLimit)
 	if err := json.NewDecoder(r.Body).Decode(dst); err != nil {
+		// The connection is not reused after a failed read, and the deadline
+		// is deliberately left in place. If it was the deadline that fired,
+		// net/http has already cancelled the connection's context; clearing
+		// the deadline now would let the server drain the rest of the body and
+		// keep the connection, and every later request on it would arrive with
+		// a dead context. Behind a proxy that connection is shared, so the
+		// next request would be some other visitor's.
+		w.Header().Set("Connection", "close")
 		writeAPIError(w, http.StatusBadRequest, "Malformed request.")
 		return false
 	}
+	_ = rc.SetReadDeadline(time.Time{})
 	return true
+}
+
+// acquireHash waits for a password-hashing slot. The returned function gives
+// the slot back; it is nil when the request was turned away, in which case the
+// response has already been written.
+//
+// A request that is turned away gets its rate-limit token back. Nothing of its
+// was checked, and without the refund anyone keeping the slots busy would also
+// be spending the administrator's own sign-in attempts for them.
+func (s *Server) acquireHash(w http.ResponseWriter, r *http.Request, key string) (release func()) {
+	timer := time.NewTimer(hashWait)
+	defer timer.Stop()
+	select {
+	case s.hashSlots <- struct{}{}:
+		return func() { <-s.hashSlots }
+	case <-r.Context().Done():
+		s.loginLimiter.Refund(key)
+		return nil
+	case <-timer.C:
+		s.loginLimiter.Refund(key)
+		w.Header().Set("Retry-After", "5")
+		writeAPIError(w, http.StatusServiceUnavailable, "The server is busy. Try again shortly.")
+		return nil
+	}
 }
 
 // ---------------------------------------------------------------- handlers
@@ -232,9 +283,26 @@ func (s *Server) handleSetup(w http.ResponseWriter, r *http.Request) {
 	if !s.checkWrite(w, r) {
 		return
 	}
-	ip := s.clientIP(r)
-	if !s.loginLimiter.Permitted(ip) {
-		s.tooManyAttempts(w, ip)
+	ip, key := s.clientIP(r), s.clientKey(r)
+	if !s.loginLimiter.Allow(key) {
+		s.tooManyAttempts(w, ip, key)
+		return
+	}
+
+	// Checked before anything expensive happens. On a configured instance this
+	// endpoint has nothing to offer, and it must not be a way to make the
+	// server hash passwords for whoever asks. The token taken above stays
+	// taken: repeated attempts here are someone trying to seize a live
+	// instance, not an operator fixing a typo.
+	exists, err := s.store.AdminExists(r.Context())
+	if err != nil {
+		s.log.Error("admin lookup failed", "error", err)
+		writeAPIError(w, http.StatusInternalServerError, "Could not complete setup.")
+		return
+	}
+	if exists {
+		s.log.Warn("setup attempted on a configured instance", "ip", ip)
+		writeAPIError(w, http.StatusConflict, "This instance is already set up.")
 		return
 	}
 
@@ -243,16 +311,25 @@ func (s *Server) handleSetup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Nothing is being guessed at on an unclaimed instance, so an operator
+	// working out what the form accepts is not charged for it.
 	if err := auth.ValidateUsername(req.Username); err != nil {
+		s.loginLimiter.Refund(key)
 		writeAPIError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	if err := auth.ValidatePassword(req.Password); err != nil {
+		s.loginLimiter.Refund(key)
 		writeAPIError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 
+	release := s.acquireHash(w, r, key)
+	if release == nil {
+		return
+	}
 	hash, err := auth.HashPassword(req.Password)
+	release()
 	if err != nil {
 		s.log.Error("password hashing failed", "error", err)
 		writeAPIError(w, http.StatusInternalServerError, "Could not complete setup.")
@@ -260,9 +337,7 @@ func (s *Server) handleSetup(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := s.store.CreateAdmin(r.Context(), req.Username, hash, time.Now()); err != nil {
 		if errors.Is(err, store.ErrAdminExists) {
-			// Repeated attempts here are someone trying to seize a live
-			// instance, not an operator fixing a typo.
-			s.loginLimiter.Penalize(ip)
+			// Lost a race with another setup request.
 			s.log.Warn("setup attempted on a configured instance", "ip", ip)
 			writeAPIError(w, http.StatusConflict, "This instance is already set up.")
 			return
@@ -276,6 +351,7 @@ func (s *Server) handleSetup(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusInternalServerError, "Setup succeeded but sign-in failed. Reload the page.")
 		return
 	}
+	s.loginLimiter.Refund(key)
 	s.log.Info("setup completed", "username", req.Username, "ip", ip)
 	writeJSON(w, http.StatusCreated, sessionJSON{State: "ok", Username: req.Username})
 }
@@ -293,9 +369,13 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	if !s.checkWrite(w, r) {
 		return
 	}
-	ip := s.clientIP(r)
-	if !s.loginLimiter.Permitted(ip) {
-		s.tooManyAttempts(w, ip)
+	// The token is taken here, before the password is looked at, and handed
+	// back only on success. Charging after the check instead would let every
+	// request sent during one bcrypt computation through before any of them
+	// had been counted.
+	ip, key := s.clientIP(r), s.clientKey(r)
+	if !s.loginLimiter.Allow(key) {
+		s.tooManyAttempts(w, ip, key)
 		return
 	}
 
@@ -318,11 +398,15 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	if admin != nil {
 		storedName, storedHash = admin.Username, admin.PasswordHash
 	}
+	release := s.acquireHash(w, r, key)
+	if release == nil {
+		return
+	}
 	nameOK := auth.SecretEqual(storedName, req.Username)
 	passOK := auth.VerifyPassword(storedHash, req.Password)
+	release()
 
 	if admin == nil || !nameOK || !passOK {
-		s.loginLimiter.Penalize(ip)
 		s.log.Warn("failed sign-in", "ip", ip)
 		writeAPIError(w, http.StatusUnauthorized, "Incorrect username or password.")
 		return
@@ -333,6 +417,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusInternalServerError, "Could not sign in.")
 		return
 	}
+	s.loginLimiter.Refund(key)
 	s.log.Info("signed in", "username", admin.Username, "ip", ip)
 	writeJSON(w, http.StatusOK, sessionJSON{State: "ok", Username: admin.Username})
 }
@@ -365,9 +450,9 @@ func (s *Server) handlePassword(w http.ResponseWriter, r *http.Request) {
 	if !s.requireAuth(w, r) || !s.checkWrite(w, r) {
 		return
 	}
-	ip := s.clientIP(r)
-	if !s.loginLimiter.Permitted(ip) {
-		s.tooManyAttempts(w, ip)
+	ip, key := s.clientIP(r), s.clientKey(r)
+	if !s.loginLimiter.Allow(key) {
+		s.tooManyAttempts(w, ip, key)
 		return
 	}
 
@@ -382,12 +467,19 @@ func (s *Server) handlePassword(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusInternalServerError, "Could not change the password.")
 		return
 	}
+	// One slot covers both the check and the new hash below.
+	release := s.acquireHash(w, r, key)
+	if release == nil {
+		return
+	}
+	defer release()
 	if !auth.VerifyPassword(admin.PasswordHash, req.CurrentPassword) {
-		s.loginLimiter.Penalize(ip)
 		s.log.Warn("password change rejected: wrong current password", "ip", ip)
 		writeAPIError(w, http.StatusUnauthorized, "Current password is incorrect.")
 		return
 	}
+	// The current password was right, so this was not a guess.
+	s.loginLimiter.Refund(key)
 	if err := auth.ValidatePassword(req.NewPassword); err != nil {
 		writeAPIError(w, http.StatusBadRequest, err.Error())
 		return
@@ -421,8 +513,8 @@ func (s *Server) handlePassword(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, sessionJSON{State: "ok", Username: admin.Username})
 }
 
-func (s *Server) tooManyAttempts(w http.ResponseWriter, ip string) {
-	retry := s.loginLimiter.RetryAfter(ip)
+func (s *Server) tooManyAttempts(w http.ResponseWriter, ip, key string) {
+	retry := s.loginLimiter.RetryAfter(key)
 	w.Header().Set("Retry-After", formatSeconds(retry))
 	s.log.Warn("auth rate limited", "ip", ip)
 	writeAPIError(w, http.StatusTooManyRequests, "Too many attempts. Try again shortly.")

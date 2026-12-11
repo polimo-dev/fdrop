@@ -27,6 +27,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"strings"
 	"time"
 
@@ -38,7 +39,7 @@ import (
 )
 
 const (
-	// missPerMinute bounds how fast one IP can probe the 5-character ID space.
+	// missPerMinute bounds how fast one client can probe the ID space.
 	missPerMinute = 20
 	// uploadsPerMinute is a courtesy limit on top of authentication.
 	uploadsPerMinute = 30
@@ -58,6 +59,7 @@ type Server struct {
 	uploadLimiter *ratelimit.Limiter
 	loginLimiter  *ratelimit.Limiter
 	uploadSlots   chan struct{}
+	hashSlots     chan struct{}
 	done          chan struct{}
 }
 
@@ -73,6 +75,7 @@ func New(cfg *config.Config, st *store.Store, blobs *blob.Store, qm *quota.Manag
 		uploadLimiter: ratelimit.New(uploadsPerMinute, time.Minute),
 		loginLimiter:  ratelimit.New(loginPerMinute, time.Minute),
 		uploadSlots:   make(chan struct{}, cfg.MaxConcurrentUploads),
+		hashSlots:     make(chan struct{}, maxConcurrentHashes),
 		done:          make(chan struct{}),
 	}
 	go s.missLimiter.Run(s.done)
@@ -137,7 +140,8 @@ func (s *Server) recoverer(next http.Handler) http.Handler {
 	})
 }
 
-// clientIP resolves the address used for rate limiting.
+// clientIP resolves the address a request came from, for logs. Rate limiting
+// keys on clientKey, which is derived from it.
 //
 // X-Forwarded-For is only consulted when the operator has confirmed a proxy is
 // in front. Trusting it unconditionally would let anyone reaching the port
@@ -158,6 +162,28 @@ func (s *Server) clientIP(r *http.Request) string {
 		return r.RemoteAddr
 	}
 	return host
+}
+
+// clientKey is the identity a client is rate limited under.
+//
+// For IPv4 that is the address. An IPv6 client is identified by its /64: a
+// single subscriber is routinely handed a whole /64, so limiting per address
+// would give one machine 2^64 separate allowances to rotate through.
+func (s *Server) clientKey(r *http.Request) string {
+	ip := s.clientIP(r)
+	addr, err := netip.ParseAddr(ip)
+	if err != nil {
+		return ip
+	}
+	addr = addr.Unmap().WithZone("")
+	if addr.Is4() {
+		return addr.String()
+	}
+	prefix, err := addr.Prefix(64)
+	if err != nil {
+		return addr.String()
+	}
+	return prefix.String()
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {

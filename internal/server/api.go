@@ -162,9 +162,9 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 	if !s.requireAuth(w, r) || !s.checkWrite(w, r) {
 		return
 	}
-	ip := s.clientIP(r)
-	if !s.uploadLimiter.Allow(ip) {
-		w.Header().Set("Retry-After", formatSeconds(s.uploadLimiter.RetryAfter(ip)))
+	ip, client := s.clientIP(r), s.clientKey(r)
+	if !s.uploadLimiter.Allow(client) {
+		w.Header().Set("Retry-After", formatSeconds(s.uploadLimiter.RetryAfter(client)))
 		writeAPIError(w, http.StatusTooManyRequests, "Too many requests. Try again in a moment.")
 		return
 	}
