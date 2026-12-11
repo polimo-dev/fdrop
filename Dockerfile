@@ -4,7 +4,7 @@
 # Pinned to BUILDPLATFORM so the compiler runs natively and cross-compiles,
 # rather than running the whole toolchain under emulation. Building an amd64
 # image from an arm64 machine then costs seconds instead of minutes.
-FROM --platform=$BUILDPLATFORM golang:1.27-alpine AS build
+FROM --platform=$BUILDPLATFORM golang:1.27.5-alpine AS build
 
 WORKDIR /src
 
